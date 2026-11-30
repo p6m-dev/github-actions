@@ -50,6 +50,11 @@ on:
         type: string
         default: './Dockerfile'
         required: false
+      RELEASE_TYPE:
+        description: "Level of the version bump after a release on main: patch, minor or major. Empty falls back to the caller's workflow_dispatch input `release_type`, then to patch."
+        type: string
+        required: false
+        default: ""
 
 env:
   ARTIFACTORY_HOSTNAME: ${{ inputs.ARTIFACTORY_HOSTNAME || vars.P6M_ARTIFACTORY_HOSTNAME }}
@@ -63,6 +68,13 @@ jobs:
     #   version: ${{ steps.pkg-version.outputs.VERSION }}
       digest: ${{ steps.docker_build.outputs.digest }}
     runs-on: ubuntu-latest
+    # Builds of main tag a release and push a version bump to main, so they run one at a
+    # time per repository. cut-tag-dotnet-service.yaml uses the same group. Other refs get a
+    # group of their own and never wait. Never cancel in progress: a cancelled run may
+    # already have pushed its tag.
+    concurrency:
+      group: p6m-dotnet-release-${{ github.repository }}-${{ github.ref_name == 'main' && 'main' || github.run_id }}
+      cancel-in-progress: false
 
     steps:
       - uses: actions/checkout@v4
@@ -143,78 +155,145 @@ jobs:
           echo "tag_name=v$version"
           echo "tag_name=v$version" >> $GITHUB_OUTPUT
 
-      - name: Commit & Tag Version
+      # Release order: tag, then GitHub release, then the version bump. The release carries
+      # digest.txt, which promote-tag-with-digest.yaml downloads, so it must exist before
+      # anything that can fail. Previously the bump ran first: a rejected bump push left a
+      # tag with no release (unpromotable), and every later run failed on the taken tag.
+      - name: Tag Release Version
         if: github.ref_name == 'main'
+        id: TAG_RELEASE
         run: |
-          git config user.name github-actions
-          git config user.email github-actions@github.com
-          git tag -a ${{ steps.TAG.outputs.tag_name }} -m "Release ${{ steps.TAG.outputs.value }}"
-          git push origin ${{ steps.TAG.outputs.tag_name }}
+          tag="${{ steps.TAG.outputs.tag_name }}"
+          head=$(git rev-parse HEAD)
+          # Peel the annotated tag to its commit; empty means the tag does not exist yet.
+          peeled=$(git ls-remote origin "refs/tags/${tag}^{}" | cut -f1)
 
-      - name: Bump release version
-        if: github.ref_name == 'main'
-        id: increment_version
-        run: |
-          # Split version into components
-          IFS='.' read -ra VERSION_PARTS <<< "${{ steps.TAG.outputs.release_version }}"
-          MAJOR=${VERSION_PARTS[0]}
-          MINOR=${VERSION_PARTS[1]}
-          PATCH=${VERSION_PARTS[2]}
-
-          # Determine which part to increment based on input
-          if [ "${{ github.event.inputs.release_type }}" == "major" ]; then
-            MAJOR=$((MAJOR + 1))
-            MINOR=0
-            PATCH=0
-          elif [ "${{ github.event.inputs.release_type }}" == "minor" ]; then
-            MINOR=$((MINOR + 1))
-            PATCH=0
+          if [ -z "$peeled" ]; then
+            git config user.name github-actions
+            git config user.email github-actions@github.com
+            git tag -a "$tag" -m "Release ${{ steps.TAG.outputs.release_version }}"
+            git push origin "$tag"
+            echo "owns_tag=true" >> "$GITHUB_OUTPUT"
+            echo "new_tag=true" >> "$GITHUB_OUTPUT"
+          elif [ "$peeled" = "$head" ]; then
+            # A re-run of this commit: the tag is ours. The release step creates the release
+            # if an earlier attempt never did, and leaves an existing one untouched.
+            echo "Tag ${tag} already marks this commit."
+            echo "owns_tag=true" >> "$GITHUB_OUTPUT"
+            echo "new_tag=false" >> "$GITHUB_OUTPUT"
           else
-            PATCH=$((PATCH + 1))
+            # The version was released from another commit, because main still declares an
+            # already-released version. This run's image still deploys to dev through the
+            # digest dispatch, but gets no release of its own. The bump step repairs main.
+            echo "::warning::Tag ${tag} already marks ${peeled}. This run creates no release; the bump step moves main to the next unreleased version."
+            echo "owns_tag=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # Construct the new version
-          NEW_VERSION="$MAJOR.$MINOR.$PATCH"
-
-          echo "New version: $NEW_VERSION"
-          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
-
-          xmlstarlet ed --inplace -u "//VersionPrefix" -v "${NEW_VERSION}" Directory.Build.props
-          cat Directory.Build.props  # Print to verify the update
-
-          git config user.name github-actions
-          git config user.email github-actions@github.com
-          git add .
-          git commit -am "[skip ci] Bump version ${NEW_VERSION}"
-          git push origin main
-
-      - name: Record Summary
-        run: |
-          echo "### Tag Name" >> $GITHUB_STEP_SUMMARY
-          echo "${{ steps.TAG.outputs.tag_name }}" >> $GITHUB_STEP_SUMMARY
-          echo "### Docker Image Digest" >> $GITHUB_STEP_SUMMARY
-          echo "${{ steps.docker_build.outputs.digest }}" >> $GITHUB_STEP_SUMMARY
-          echo "### Release Version" >> $GITHUB_STEP_SUMMARY
-          echo "${{ steps.TAG.outputs.release_version }}" >> $GITHUB_STEP_SUMMARY
-      
       - name: Prepare Artifact
         if: github.ref_name == 'main'
         run: |
           echo "${{ steps.docker_build.outputs.digest }}" >> digest.txt
-      
-      - name: Create Github Release 
-        if: github.ref_name == 'main'
+
+      - name: Create Github Release
+        if: github.ref_name == 'main' && steps.TAG_RELEASE.outputs.owns_tag == 'true'
         uses: ncipollo/release-action@v1.12.0
         with:
           name: ${{ steps.TAG.outputs.tag_name }}
           tag: ${{ steps.TAG.outputs.tag_name }}
-          makeLatest: true
+          # A re-run never rewrites an existing release's digest, and a release repaired
+          # for an older tag does not displace the latest one.
+          skipIfReleaseExists: true
+          makeLatest: ${{ steps.TAG_RELEASE.outputs.new_tag == 'true' }}
           artifacts: "digest.txt"
           removeArtifacts: true
           generateReleaseNotes: true
           body: |
             Release Version: `${{ steps.TAG.outputs.release_version }}`
             Docker image digest: `${{ steps.docker_build.outputs.digest }}`
+
+      - name: Bump release version
+        if: github.ref_name == 'main'
+        id: increment_version
+        env:
+          RELEASE_TYPE: ${{ inputs.RELEASE_TYPE || github.event.inputs.release_type || 'patch' }}
+        run: |
+          # Invariant: main declares a version with no tag yet. The step reads main's current
+          # tip rather than this run's checkout, so it also repairs a bump an earlier run lost,
+          # and does nothing when main already declares an unreleased version.
+          tag_exists() {
+            local rc=0
+            git ls-remote --exit-code origin "refs/tags/v$1" >/dev/null 2>&1 || rc=$?
+            case $rc in
+              0) return 0 ;;
+              2) return 1 ;;
+              *) echo "::error::git ls-remote failed while checking v$1 (exit $rc)."; exit 1 ;;
+            esac
+          }
+
+          case "$RELEASE_TYPE" in
+            patch|minor|major) ;;
+            *) echo "::warning::Unknown RELEASE_TYPE '${RELEASE_TYPE}'; using patch."; RELEASE_TYPE="patch" ;;
+          esac
+
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git checkout --force -B version-bump FETCH_HEAD
+
+            tip_version=$(xmlstarlet sel -t -v "//VersionPrefix" Directory.Build.props)
+            if ! tag_exists "$tip_version"; then
+              echo "main declares ${tip_version}, which is unreleased. No bump needed."
+              echo "new_version=${tip_version}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$tip_version"
+            case "$RELEASE_TYPE" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              *) PATCH=$((PATCH + 1)) ;;
+            esac
+
+            # Skip past versions that are already tagged (main fell behind the tags).
+            skips=0
+            while tag_exists "${MAJOR}.${MINOR}.${PATCH}"; do
+              skips=$((skips + 1))
+              if [ "$skips" -ge 50 ]; then
+                echo "::error::50 versions after ${tip_version} are already tagged. Set VersionPrefix in Directory.Build.props on main to the next unreleased version."
+                exit 1
+              fi
+              PATCH=$((PATCH + 1))
+            done
+            NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+
+            xmlstarlet ed --inplace -u "//VersionPrefix" -v "${NEW_VERSION}" Directory.Build.props
+            git commit -m "[skip ci] Bump version ${NEW_VERSION}" -- Directory.Build.props
+
+            if git push origin HEAD:main; then
+              echo "New version: ${NEW_VERSION}"
+              echo "new_version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Bump push failed (attempt ${attempt}/3); retrying from main's current tip."
+            sleep $((attempt * 10))
+          done
+
+          echo "::error::The version bump could not be pushed after 3 attempts. The release is recorded; the next build of main repairs the version automatically."
+          exit 1
+
+      - name: Record Summary
+        if: always()
+        run: |
+          echo "### Tag Name" >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.TAG.outputs.tag_name }} (release created: ${{ steps.TAG_RELEASE.outputs.owns_tag || 'n/a' }})" >> $GITHUB_STEP_SUMMARY
+          echo "### Docker Image Digest" >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.docker_build.outputs.digest }}" >> $GITHUB_STEP_SUMMARY
+          echo "### Release Version" >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.TAG.outputs.release_version }}" >> $GITHUB_STEP_SUMMARY
+          echo "### Next Version on main" >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.increment_version.outputs.new_version || 'n/a' }}" >> $GITHUB_STEP_SUMMARY
 
   trigger-cd:
     name: Trigger CD
