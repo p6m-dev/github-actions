@@ -68,8 +68,9 @@ jobs:
             RESOURCE_BASE_PATH=".platform/kubernetes"
           fi
 
-          # Pin the remote base to the app commit that built this image, so a later merge to the
-          # app repo can't change what Argo applies. Empty => unpinned (callers that send no ref).
+          # Pin the remote base to the commit the dispatch sends (the build's commit, or HEAD at
+          # promote time), so a later merge to the app repo can't change what Argo applies.
+          # Empty => unpinned (callers that send no ref).
           REF_SUFFIX=""
           if [ -n "$SOURCE_REF" ]; then
             if ! [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]; then
