@@ -12,8 +12,10 @@ on:
     inputs:
       AWS_ACCOUNT_ID:
         required: true
+        type: string
       AWS_TFSTATE_BUCKET:
         required: true
+        type: string
 
 env:
   GITHUB_TOKEN: ${{ secrets.NPM_GITHUB_TOKEN }}
