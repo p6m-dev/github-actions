@@ -53,6 +53,13 @@ on:
         description: |
           Additional non-secret env vars to expose during the build step.
           Format: KEY=VALUE pairs, one per line.
+      NODE_VERSION:
+        required: false
+        type: string
+        default: "20"
+        description: |
+          Node.js version to build with, passed to actions/setup-node.
+          Defaults to 20, the version this branch has always used.
 
 env:
   ARTIFACTORY_USERNAME: ${{ secrets.ARTIFACTORY_USERNAME }}
@@ -83,10 +90,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup NodeJS 20
+      - name: Setup NodeJS ${{ inputs.NODE_VERSION }}
         uses: actions/setup-node@v1
         with:
-          node-version: 20
+          node-version: ${{ inputs.NODE_VERSION }}
 
       - name: Install pnpm
         run: npm install -g pnpm
@@ -102,9 +109,9 @@ jobs:
           path: |
             ${{ steps.pnpm-cache-dir-path.outputs.dir }}
             **\node_modules
-          key: ${{ runner.os }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
+          key: ${{ runner.os }}-node${{ inputs.NODE_VERSION }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
           restore-keys: |
-            ${{ runner.os }}-pnpm-
+            ${{ runner.os }}-node${{ inputs.NODE_VERSION }}-pnpm-
 
       - name: Install dependencies
         if: steps.pnpm-cache.outputs.cache-hit != 'true'
