@@ -53,7 +53,7 @@ on:
         description: |
           Additional non-secret env vars to expose during the build step.
           Format: KEY=VALUE pairs, one per line.
-      node-version:
+      NODE_VERSION:
         required: false
         type: string
         default: "20"
@@ -90,10 +90,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup NodeJS ${{ inputs.node-version }}
+      - name: Setup NodeJS ${{ inputs.NODE_VERSION }}
         uses: actions/setup-node@v1
         with:
-          node-version: ${{ inputs.node-version }}
+          node-version: ${{ inputs.NODE_VERSION }}
 
       - name: Install pnpm
         run: npm install -g pnpm
@@ -109,9 +109,9 @@ jobs:
           path: |
             ${{ steps.pnpm-cache-dir-path.outputs.dir }}
             **\node_modules
-          key: ${{ runner.os }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
+          key: ${{ runner.os }}-node${{ inputs.NODE_VERSION }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
           restore-keys: |
-            ${{ runner.os }}-pnpm-
+            ${{ runner.os }}-node${{ inputs.NODE_VERSION }}-pnpm-
 
       - name: Install dependencies
         if: steps.pnpm-cache.outputs.cache-hit != 'true'

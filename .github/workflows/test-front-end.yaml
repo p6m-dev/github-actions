@@ -6,7 +6,7 @@ on:
       REACT_APP_ENV:
         required: false
         type: string
-      node-version:
+      NODE_VERSION:
         required: false
         type: string
         default: "20"
@@ -45,10 +45,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.ref }}
           fetch-depth: 0
 
-      - name: Setup NodeJS ${{ inputs.node-version }}
+      - name: Setup NodeJS ${{ inputs.NODE_VERSION }}
         uses: actions/setup-node@v1
         with:
-          node-version: ${{ inputs.node-version }}
+          node-version: ${{ inputs.NODE_VERSION }}
 
       - name: Install pnpm
         run: npm install -g pnpm
@@ -64,9 +64,9 @@ jobs:
           path: |
             ${{ steps.pnpm-cache-dir-path.outputs.dir }}
             **\node_modules
-          key: ${{ runner.os }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
+          key: ${{ runner.os }}-node${{ inputs.NODE_VERSION }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
           restore-keys: |
-            ${{ runner.os }}-pnpm-
+            ${{ runner.os }}-node${{ inputs.NODE_VERSION }}-pnpm-
 
       - name: Install dependencies
         if: steps.pnpm-cache.outputs.cache-hit != 'true'
